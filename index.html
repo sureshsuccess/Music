@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101014">
+<title>My Music</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent}
+body{background:#101014;color:#eee;font:16px system-ui,sans-serif;padding-bottom:190px}
+header{position:sticky;top:0;background:#101014;padding:calc(12px + env(safe-area-inset-top)) 16px 10px}
+h1{font-size:20px;display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+input[type=search]{width:100%;padding:10px 14px;border:0;border-radius:10px;background:#1d1d24;color:#eee;font-size:16px}
+button{background:none;border:0;color:inherit;font:inherit;cursor:pointer}
+li{list-style:none}ul{padding:0}
+li{display:flex;border-bottom:1px solid #1d1d24}
+.del{padding:0 18px;color:#777;font-size:18px}
+h1 span button{padding:0 9px}
+.t{display:block;flex:1;min-width:0;text-align:left;padding:12px 16px}
+.t b{display:block;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.t small{color:#888}
+.t.on b{color:#3ddc84}
+#status{padding:10px 16px;color:#3ddc84;font-size:14px}
+#msg{padding:24px 16px;color:#999;line-height:1.5}
+footer{position:fixed;left:0;right:0;bottom:0;background:#1a1a21;padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
+#now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px}
+#seek{width:100%;accent-color:#3ddc84;margin:8px 0 2px}
+.time{display:flex;justify-content:space-between;font-size:12px;color:#888}
+.ctl{display:flex;justify-content:space-between;align-items:center;margin-top:4px}
+.ctl button{min-width:52px;height:48px;font-size:14px;color:#aaa}
+.ctl button.act{color:#3ddc84}
+.ctl svg{width:28px;height:28px;fill:#eee}
+#play{background:#3ddc84;border-radius:50%;width:56px;height:56px;min-width:56px}
+#play svg{fill:#101014}
+</style>
+</head>
+<body>
+<header>
+<h1>My Music <span><button id="add" aria-label="Add songs">&#65291;</button><button id="key" aria-label="GitHub key">&#9881;</button><button id="reload" aria-label="Refresh list">&#8635;</button></span></h1>
+<input id="files" type="file" accept="audio/*,.mp3,.m4a,.aac,.ogg,.opus,.flac,.wav" multiple hidden>
+<input id="q" type="search" placeholder="Search songs or folders">
+</header>
+<div id="status" role="status" hidden></div>
+<div id="msg">Loading…</div>
+<ul id="list"></ul>
+<footer>
+<div id="now">Nothing playing</div>
+<input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek">
+<div class="time"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+<div class="ctl">
+<button id="shuf">Shuffle</button>
+<button id="prev" aria-label="Previous"><svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg></button>
+<button id="play" aria-label="Play or pause"></button>
+<button id="next" aria-label="Next"><svg viewBox="0 0 24 24"><path d="M16 6h2v12h-2zM6 18l8.5-6L6 6z"/></svg></button>
+<button id="rep">Repeat</button>
+</div>
+</footer>
+<audio id="a" preload="metadata"></audio>
+<script>
+// Only needed if the site is NOT on <user>.github.io/<repo>/ (e.g. custom domain)
+const OWNER = "", REPO = "";
+const $ = id => document.getElementById(id);
+const a = $("a"), EXT = /\.(mp3|m4a|aac|ogg|opus|flac|wav)$/i;
+const PLAY = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+const PAUSE = '<svg viewBox="0 0 24 24"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>';
+let all = [], shown = [], queue = [], cur = null, shuffle = false, repeat = false, fails = 0;
+let ahead = null, blobUrl = null;   // next song, downloaded early
+
+const store = {
+  get(k){ try { return JSON.parse(localStorage.getItem("music_" + k)) } catch { return null } },
+  set(k,v){ try { localStorage.setItem("music_" + k, JSON.stringify(v)) } catch {} }
+};
+
+let token = store.get("token") || "", local = {};  // local: songs added in this session
+
+function repoInfo(){
+  const owner = OWNER || (location.hostname.endsWith(".github.io") ? location.hostname.split(".")[0] : "");
+  const repo = REPO || location.pathname.split("/").filter(Boolean).filter(p => !p.endsWith(".html"))[0] || owner + ".github.io";
+  return { owner, repo };
+}
+
+function toTrack({ path, sha }){
+  const parts = path.split("/");
+  const name = parts.pop().replace(EXT, "").replace(/_/g, " ");
+  return { path, sha, name, folder: parts.filter((p,i) => i || p.toLowerCase() !== "music").join(" / "),
+           url: path.split("/").map(encodeURIComponent).join("/") };
+}
+
+const encodePath = p => p.split("/").map(encodeURIComponent).join("/");
+
+function api(path, opt = {}){
+  const { owner, repo } = repoInfo();
+  const headers = token ? { Authorization: "Bearer " + token } : {};
+  return fetch(`https://api.github.com/repos/${owner}/${repo}/${path}`, { cache: "no-cache", ...opt, headers });
+}
+
+async function load(force){
+  const saved = store.get("tracks");
+  if (saved && !force) use(saved);
+  if (!repoInfo().owner) return say("Open this from your GitHub Pages address, or set OWNER and REPO in index.html.");
+  try {
+    const r = await api("git/trees/HEAD?recursive=1");
+    if (!r.ok && r.status !== 409) throw new Error(r.status);   // 409 = empty repo
+    const items = (r.ok ? (await r.json()).tree : [])
+      .filter(f => f.type === "blob" && EXT.test(f.path))
+      .map(f => ({ path: f.path, sha: f.sha }));
+    store.set("tracks", items);
+    use(items);
+  } catch (e) {
+    say("Could not read the song list (" + e.message + "). " +
+      (e.message === "401" ? "Your key is wrong or expired: tap ⚙." : "Check your connection, then tap ↻."));
+  }
+}
+
+function say(t){ $("msg").textContent = t; $("msg").hidden = !t; }
+function note(t){ $("status").textContent = t; $("status").hidden = !t; }
+
+const byPath = (x,y) => x.path.localeCompare(y.path, undefined, { numeric: true });
+function use(items){ all = items.map(toTrack).sort(byPath); render(); }
+const persist = () => store.set("tracks", all.map(({ path, sha }) => ({ path, sha })));
+
+function render(){
+  const q = $("q").value.trim().toLowerCase();
+  shown = all.filter(t => (t.name + " " + t.folder).toLowerCase().includes(q));
+  say(shown.length ? "" : all.length ? "No match." : "No songs yet. Tap ＋ to add some.");
+  $("list").replaceChildren(...shown.map(t => {
+    const li = document.createElement("li"), b = document.createElement("button");
+    const n = document.createElement("b"), s = document.createElement("small");
+    b.className = "t" + (cur && cur.path === t.path ? " on" : "");
+    n.textContent = t.name; s.textContent = t.folder;
+    b.append(n, s);
+    b.onclick = () => { queue = shown.slice(); drop(); start(t); };
+    li.append(b);
+    if (token) {
+      const d = document.createElement("button");
+      d.className = "del"; d.textContent = "✕";
+      d.setAttribute("aria-label", "Delete " + t.name);
+      d.onclick = () => remove(t);
+      li.append(d);
+    }
+    return li;
+  }));
+}
+
+function why(status){
+  return status === 401 ? "key is wrong or expired" :
+         status === 403 || status === 404 ? "key has no write access to this repo" :
+         status === 409 ? "GitHub was busy, try again" : "error " + status;
+}
+
+async function remove(t){
+  if (!confirm(`Delete "${t.name}" from GitHub?`)) return;
+  note("Deleting…");
+  try {
+    const r = await api("contents/" + encodePath(t.path), { method: "DELETE",
+      body: JSON.stringify({ message: "Delete " + t.name, sha: t.sha }) });
+    if (!r.ok) return note("Not deleted: " + why(r.status));
+    all = all.filter(x => x.path !== t.path);
+    queue = queue.filter(x => x.path !== t.path);
+    drop();
+    if (cur && cur.path === t.path) {
+      a.pause(); a.removeAttribute("src"); a.load(); cur = null;
+      $("now").textContent = "Nothing playing";
+    }
+    persist(); render(); note("Deleted " + t.name);
+  } catch { note("Not deleted: no connection"); }
+}
+
+const base64 = file => new Promise((ok, no) => {
+  const f = new FileReader();
+  f.onload = () => ok(f.result.split(",")[1]);
+  f.onerror = no;
+  f.readAsDataURL(file);
+});
+
+let busy = false;
+async function upload(files){
+  if (busy) return;
+  busy = true;
+  const failed = [];
+  let done = 0;
+  for (const [i, file] of files.entries()) {   // one at a time: parallel commits clash
+    note(`Adding ${i+1} of ${files.length}: ${file.name}. Keep the app open.`);
+    const path = "music/" + file.name.replace(/[\\/]/g, "-");
+    if (!EXT.test(path)) { failed.push(file.name + " (not an audio file)"); continue; }
+    if (file.size > 25 * 1024 * 1024) { failed.push(file.name + " (over 25 MB)"); continue; }
+    try {
+      const r = await api("contents/" + encodePath(path), { method: "PUT",
+        body: JSON.stringify({ message: "Add " + file.name, content: await base64(file) }) });
+      if (!r.ok) { failed.push(`${file.name} (${r.status === 422 ? "already there" : why(r.status)})`); continue; }
+      local[path] = URL.createObjectURL(file);
+      all = all.filter(t => t.path !== path).concat(toTrack({ path, sha: (await r.json()).content.sha })).sort(byPath);
+      done++; persist(); render();
+    } catch { failed.push(file.name + " (upload failed)"); }
+  }
+  busy = false;
+  note(`Added ${done} song${done === 1 ? "" : "s"}.` + (failed.length ? " Not added: " + failed.join(", ") : ""));
+}
+
+function mark(){
+  [...$("list").children].forEach((li,i) => li.firstChild.classList.toggle("on", !!cur && shown[i].path === cur.path));
+  document.querySelector(".t.on")?.scrollIntoView({ block: "nearest" });
+}
+
+function pick(d){
+  if (!queue.length) queue = shown.slice();
+  if (!queue.length) return null;
+  let i = queue.findIndex(t => cur && t.path === cur.path);
+  if (shuffle && queue.length > 1) {
+    let j; do j = Math.floor(Math.random() * queue.length); while (j === i);
+    i = j;
+  } else i = i < 0 ? 0 : (i + d + queue.length) % queue.length;
+  return queue[i];
+}
+
+function drop(){
+  if (!ahead) return;
+  ahead.ctl.abort();
+  if (ahead.url) URL.revokeObjectURL(ahead.url);
+  ahead = null;
+}
+
+async function prefetch(){
+  if (ahead) return;
+  const t = pick(1);
+  if (!t || local[t.path] || (cur && t.path === cur.path)) return;
+  const item = ahead = { track: t, ctl: new AbortController(), url: null };
+  try {
+    const r = await fetch(t.url, { signal: item.ctl.signal });
+    if (!r.ok) return;
+    const blob = await r.blob();
+    if (ahead === item) item.url = URL.createObjectURL(blob);
+  } catch {}   // not ready: the song just streams normally
+}
+
+function start(t){
+  const ready = ahead && ahead.track.path === t.path ? ahead.url : null;
+  if (ready) ahead = null; else drop();
+  const old = blobUrl;
+  blobUrl = ready;
+  cur = t;
+  a.src = ready || local[t.path] || t.url;
+  a.play().catch(() => {});
+  if (old) URL.revokeObjectURL(old);
+  $("now").textContent = t.name;
+  $("seek").value = 0;
+  mark();
+  if ("mediaSession" in navigator)
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t.name, artist: t.folder || "My Music",
+      artwork: [{ src: "icon-512.png", sizes: "512x512", type: "image/png" }] });
+}
+
+function step(d){
+  const t = d > 0 && ahead ? ahead.track : pick(d);
+  if (t) start(t);
+}
+
+const toggle = () => !cur ? step(1) : a.paused ? a.play() : a.pause();
+const prev = () => a.currentTime > 3 ? a.currentTime = 0 : step(-1);
+const fmt = s => isFinite(s) ? Math.floor(s/60) + ":" + String(Math.floor(s%60)).padStart(2,"0") : "0:00";
+
+$("play").innerHTML = PLAY;
+$("play").onclick = toggle;
+$("next").onclick = () => step(1);
+$("prev").onclick = prev;
+$("shuf").onclick = e => { e.target.classList.toggle("act", shuffle = !shuffle); drop(); if (cur) prefetch(); };
+$("rep").onclick = e => { e.target.classList.toggle("act", repeat = !repeat); a.loop = repeat; };
+$("reload").onclick = () => load(true);
+$("q").oninput = render;
+$("add").onclick = () => token ? $("files").click() : note("To add or delete songs, first tap ⚙ and paste your GitHub key.");
+$("files").onchange = e => { upload([...e.target.files]); e.target.value = ""; };
+$("key").onclick = () => {
+  const v = prompt(token ? "Key is saved. Paste a new one, or type remove to delete it." : "Paste your GitHub key");
+  if (!v || !v.trim()) return;
+  token = v.trim() === "remove" ? "" : v.trim();
+  store.set("token", token);
+  note(token ? "Key saved on this device." : "Key removed.");
+  load(true);
+};
+a.onplay = () => $("play").innerHTML = PAUSE;
+a.onplaying = () => { fails = 0; $("now").textContent = cur.name; prefetch(); };
+a.onwaiting = () => $("now").textContent = "Loading… " + cur.name;
+a.onpause = () => $("play").innerHTML = PLAY;
+a.onended = () => step(1);
+a.onerror = () => { if (!cur) return; $("now").textContent = "Can't play yet: " + cur.name + " (new songs take a minute or two)"; if (++fails < 3) step(1); };
+a.ontimeupdate = () => {
+  $("cur").textContent = fmt(a.currentTime);
+  $("dur").textContent = fmt(a.duration);
+  if (a.duration) $("seek").value = a.currentTime / a.duration * 1000;
+};
+$("seek").oninput = e => { if (a.duration) a.currentTime = e.target.value / 1000 * a.duration; };
+
+if ("mediaSession" in navigator) {
+  const m = navigator.mediaSession;
+  m.setActionHandler("play", () => a.play());
+  m.setActionHandler("pause", () => a.pause());
+  m.setActionHandler("nexttrack", () => step(1));
+  m.setActionHandler("previoustrack", prev);
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+load();
+</script>
+</body>
+</html>
